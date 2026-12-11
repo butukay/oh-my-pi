@@ -12,6 +12,7 @@ import type {
 	ClientCapabilities,
 	RequestPermissionRequest,
 	RequestPermissionResponse,
+	RequestPermissionWireRequest,
 	ToolCallUpdate,
 } from "@oh-my-pi/pi-utils/acp";
 import type {
@@ -23,11 +24,13 @@ import type {
 	ClientBridgePermissionToolCall,
 	ClientBridgeTerminalHandle,
 } from "../../session/client-bridge";
+import { adaptPermissionRequestForV2 } from "./acp-v2";
 
 export function createAcpClientBridge(
 	connection: AgentSideConnection,
 	sessionId: string,
 	clientCapabilities: ClientCapabilities | undefined,
+	protocolVersion: 1 | 2 = 1,
 ): ClientBridge {
 	const capabilities: ClientBridgeCapabilities = {
 		readTextFile: clientCapabilities?.fs?.readTextFile === true,
@@ -73,7 +76,7 @@ export function createAcpClientBridge(
 	}
 
 	bridge.requestPermission = (toolCall, options, signal) =>
-		requestPermission(connection, sessionId, toolCall, options, signal);
+		requestPermission(connection, sessionId, toolCall, options, signal, protocolVersion);
 
 	return bridge;
 }
@@ -124,6 +127,7 @@ async function requestPermission(
 	toolCall: ClientBridgePermissionToolCall,
 	options: ClientBridgePermissionOption[],
 	signal: AbortSignal | undefined,
+	protocolVersion: 1 | 2 = 1,
 ): Promise<ClientBridgePermissionOutcome> {
 	const update: ToolCallUpdate = {
 		toolCallId: toolCall.toolCallId,
@@ -139,11 +143,13 @@ async function requestPermission(
 		name: option.name,
 		kind: option.kind,
 	}));
-	const request: RequestPermissionRequest = {
+	const rawRequest: RequestPermissionRequest = {
 		sessionId,
 		toolCall: update,
 		options: acpOptions,
 	};
+	const request: RequestPermissionWireRequest =
+		protocolVersion >= 2 ? adaptPermissionRequestForV2(rawRequest) : rawRequest;
 	if (signal?.aborted) {
 		return { outcome: "cancelled" };
 	}

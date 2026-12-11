@@ -637,6 +637,7 @@ export function createAcpSessionFactory(args: AcpSessionFactoryOptions): AcpSess
 		// The launch-cwd title prompt does not apply: re-discover `TITLE_SYSTEM.md` for this workspace (PR #3736).
 		const titleSystemPrompt = await resolvePromptInput(discoverTitleSystemPromptFile(cwd), "title system prompt");
 		const eventBus = new EventBus();
+		const subagentEventBus = new EventBus();
 		const trustedExtensions = args.parsedArgs.trustedExtensions?.length
 			? await loadTrustedSessionExtensions(args.baseOptions, cwd, eventBus)
 			: undefined;
@@ -656,6 +657,7 @@ export function createAcpSessionFactory(args: AcpSessionFactoryOptions): AcpSess
 			enableMCP: false,
 			titleSystemPrompt,
 			eventBus,
+			subagentEventBus,
 			preloadedExtensions: trustedExtensions,
 		});
 		const runner = nextSession.extensionRunner;
@@ -688,7 +690,7 @@ export function createAcpSessionFactory(args: AcpSessionFactoryOptions): AcpSess
 			await rebuildScopedModels(nextSession, args.parsedArgs, args.modelRegistry, nextSettings);
 			rebuildScopedModelsInBackground(nextSession, args.parsedArgs, args.modelRegistry, nextSettings);
 		}
-		return { session: nextSession, setToolUIContext };
+		return { session: nextSession, setToolUIContext, subagentEventBus };
 	};
 }
 

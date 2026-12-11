@@ -70,14 +70,24 @@ const SessionUpdate = type({
 	sessionUpdate: "'agent_message_chunk' | 'agent_thought_chunk' | 'user_message_chunk'",
 	content: ContentBlock,
 })
+	.or({
+		sessionUpdate: "'agent_message' | 'agent_thought' | 'user_message'",
+		messageId: "string",
+	})
+	.or({ sessionUpdate: "'state_update'", state: "string" })
 	.or({ sessionUpdate: "'tool_call'", toolCallId: "string", title: "string" })
 	.or({ sessionUpdate: "'tool_call_update'", toolCallId: "string" })
 	.or({ sessionUpdate: "'plan'", entries: "unknown[]" })
+	.or({ sessionUpdate: "'plan_update'", plan: "object" })
+	.or({ sessionUpdate: "'plan_removed'", planId: "string" })
 	.or({ sessionUpdate: "'current_mode_update'", currentModeId: "string" })
 	.or({ sessionUpdate: "'available_commands_update'", availableCommands: "unknown[]" })
 	.or({ sessionUpdate: "'config_option_update'", configOptions: "unknown[]" })
 	.or({ sessionUpdate: "'session_info_update'", "title?": "string | null | undefined" })
-	.or({ sessionUpdate: "'usage_update'", size: "number", used: "number" });
+	.or({ sessionUpdate: "'usage_update'", size: "number", used: "number" })
+	.or({ sessionUpdate: "'compaction_update'", compactionId: "string", status: "string" })
+	.or({ sessionUpdate: "'subagent_update'", sessionId: "string" })
+	.or({ sessionUpdate: "'session_message'", messageId: "string", content: ContentBlock.array() });
 
 /** Validator for new-session responses. */
 export const zNewSessionResponse = validator<NewSessionResponse>(IdentifiedSessionResponse, "new session response");
