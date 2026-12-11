@@ -9,8 +9,10 @@ export interface Meta {
 export type MaybePromise<T> = T | Promise<T>;
 /** ACP protocol version identifier. */
 export type ProtocolVersion = number;
-/** Current ACP protocol version. */
+/** Current ACP v1 protocol version. */
 export const PROTOCOL_VERSION = 1;
+/** ACP v2 protocol version. */
+export const PROTOCOL_VERSION_V2 = 2;
 /** Conversation session identifier. */
 export type SessionId = string;
 /** Tool call identifier. */
@@ -79,13 +81,24 @@ export interface ToolContent extends Meta {
 	type: "content";
 	content: ContentBlock;
 }
-/** File diff emitted by a tool call. */
-export interface ToolDiff extends Meta {
-	type: "diff";
-	path: string;
-	oldText?: string | null;
-	newText: string;
-}
+/** File diff emitted by a tool call (v1 oldText/newText or v2 changes/patch). */
+export type ToolDiff = (
+	| {
+			type: "diff";
+			path: string;
+			oldText?: string | null;
+			newText: string;
+	  }
+	| {
+			type: "diff";
+			changes: Array<
+				| { operation: "add" | "delete" | "modify"; path: string }
+				| { operation: "move"; oldPath: string; path: string }
+			>;
+			patch?: { format: "unified" | "snippet" | string; text: string } | null;
+	  }
+) &
+	Meta;
 /** Terminal reference emitted by a tool call. */
 export interface ToolTerminal extends Meta {
 	type: "terminal";
@@ -113,6 +126,7 @@ export interface ToolCall extends Meta {
 /** Partial update to a tool call. */
 export interface ToolCallUpdate extends Meta {
 	toolCallId: ToolCallId;
+	name?: string | null;
 	title?: string | null;
 	kind?: ToolKind | null;
 	status?: ToolCallStatus | null;
@@ -127,12 +141,32 @@ export interface PermissionOption extends Meta {
 	name: string;
 	kind: PermissionOptionKind;
 }
-/** Request for permission to execute a tool call. */
+/** Permission request subject in ACP v2. */
+export type RequestPermissionSubject =
+	| { type: "tool_call"; toolCall: ToolCallUpdate }
+	| {
+			type: "command";
+			command: string;
+			cwd: string;
+			toolCallId?: ToolCallId | null;
+			terminalId?: string | null;
+	  };
+/** Request for permission to execute a tool call (v1 wire shape). */
 export interface RequestPermissionRequest extends Meta {
 	sessionId: SessionId;
 	toolCall: ToolCallUpdate;
 	options: PermissionOption[];
 }
+/** Request for permission to execute a tool call (v2 wire shape). */
+export interface RequestPermissionRequestV2 extends Meta {
+	sessionId: SessionId;
+	title: string;
+	description?: string | null;
+	subject?: RequestPermissionSubject | null;
+	options: PermissionOption[];
+}
+/** Wire request for permission to execute a tool call (v1 or v2). */
+export type RequestPermissionWireRequest = RequestPermissionRequest | RequestPermissionRequestV2;
 /** Permission request response. */
 export interface RequestPermissionResponse extends Meta {
 	outcome: { outcome: "cancelled" } | { outcome: "selected"; optionId: string };
@@ -147,8 +181,9 @@ export interface FileSystemCapabilities {
 export interface ClientCapabilities {
 	fs?: FileSystemCapabilities;
 	terminal?: boolean;
-	auth?: { terminal?: boolean };
+	auth?: { terminal?: boolean | Record<string, unknown> };
 	elicitation?: { form?: Record<string, unknown>; url?: Record<string, unknown> };
+	subagents?: Record<string, unknown>;
 	_meta?: Record<string, unknown>;
 }
 /** Implementation identity sent during initialization. */
@@ -157,44 +192,54 @@ export interface Implementation {
 	version: string;
 	title?: string;
 }
-/** Initialization request. */
+/** Initialization request (v1 clientCapabilities/clientInfo and/or v2 capabilities/info). */
 export interface InitializeRequest extends Meta {
 	protocolVersion: ProtocolVersion;
 	clientCapabilities?: ClientCapabilities;
 	clientInfo?: Implementation | null;
+	capabilities?: ClientCapabilities & Record<string, unknown>;
+	info?: Implementation | null;
 }
 /** Authentication method using an environment variable. */
 export interface AuthMethodEnvVar extends Meta {
 	type: "env_var";
-	id: string;
+	id?: string;
+	methodId?: string;
 	name: string;
 	description?: string | null;
-	variable: string;
+	variable?: string;
+	vars?: Array<{ name: string; label?: string }>;
+	link?: string | null;
 }
 /** Authentication method using a terminal command. */
 export interface AuthMethodTerminal extends Meta {
 	type: "terminal";
-	id: string;
+	id?: string;
+	methodId?: string;
 	name: string;
 	description?: string | null;
 	command?: string;
 	args?: string[];
+	env?: Array<{ name: string; value: string }>;
 }
 /** Authentication method handled by the agent. */
 export interface AuthMethodAgent extends Meta {
 	type?: "agent";
-	id: string;
+	id?: string;
+	methodId?: string;
 	name: string;
 	description?: string | null;
 }
 /** Authentication method advertised by an agent. */
 export type AuthMethod = AuthMethodEnvVar | AuthMethodTerminal | AuthMethodAgent;
-/** Initialization response. */
+/** Initialization response (v1 agentInfo/agentCapabilities or v2 info/capabilities). */
 export interface InitializeResponse extends Meta {
 	protocolVersion: ProtocolVersion;
 	agentCapabilities?: Record<string, unknown>;
+	capabilities?: Record<string, unknown>;
 	authMethods?: AuthMethod[];
 	agentInfo?: Implementation | null;
+	info?: Implementation | null;
 }
 /** Authentication request. */
 export interface AuthenticateRequest extends Meta {
@@ -226,11 +271,11 @@ export interface SessionConfigSelectOption extends Meta {
 	name: string;
 	description?: string | null;
 }
-/** Session configuration option. */
+/** Session configuration option (v1 uses `id`, v2 wire format uses `configId`). */
 export type SessionConfigOption = (
 	| { type: "select"; currentValue: string; options: SessionConfigSelectOption[] }
 	| { type: "boolean"; currentValue: boolean }
-) & { id: string; name: string; description?: string | null; category?: string | null } & Meta;
+) & { id: string; configId?: string; name: string; description?: string | null; category?: string | null } & Meta;
 /** Shared fields for creating or restoring a session. */
 export interface SessionSetupRequest extends Meta {
 	cwd: string;
@@ -254,8 +299,12 @@ export interface LoadSessionResponse extends Meta {
 	modes?: SessionModeState | null;
 	configOptions?: SessionConfigOption[] | null;
 }
+/** Replay cursor for ACP v2 `session/resume`. */
+export type ReplayFrom = { type: "start" } | ({ type: string } & Record<string, unknown>);
 /** Resume-session request. */
-export interface ResumeSessionRequest extends LoadSessionRequest {}
+export interface ResumeSessionRequest extends LoadSessionRequest {
+	replayFrom?: ReplayFrom | null;
+}
 /** Resume-session response. */
 export interface ResumeSessionResponse extends LoadSessionResponse {}
 /** Fork-session request. */
@@ -268,6 +317,12 @@ export interface CloseSessionRequest extends Meta {
 }
 /** Close-session response. */
 export interface CloseSessionResponse extends Meta {}
+/** Delete-session request. */
+export interface DeleteSessionRequest extends Meta {
+	sessionId: SessionId;
+}
+/** Delete-session response. */
+export interface DeleteSessionResponse extends Meta {}
 /** Session-list request. */
 export interface ListSessionsRequest extends Meta {
 	cwd?: string | null;
@@ -294,10 +349,11 @@ export interface SetSessionModeRequest extends Meta {
 }
 /** Set-mode response. */
 export interface SetSessionModeResponse extends Meta {}
-/** Set-config request. */
+/** Set-config request (v1 omits `type`; v2 sets `type: "id" | "boolean"`). */
 export interface SetSessionConfigOptionRequest extends Meta {
 	sessionId: SessionId;
 	configId: string;
+	type?: "id" | "boolean" | string;
 	value: string | boolean;
 }
 /** Set-config response. */
@@ -305,11 +361,11 @@ export interface SetSessionConfigOptionResponse extends Meta {
 	configOptions: SessionConfigOption[];
 }
 
-/** Slash command advertised by an agent. */
+/** Slash command advertised by an agent (v1 `{ hint }` or v2 `{ type: "text", hint }`). */
 export interface AvailableCommand extends Meta {
 	name: string;
 	description: string;
-	input?: { hint: string } | null;
+	input?: { hint: string } | { type: "text"; hint: string } | null;
 }
 /** Session plan entry. */
 export interface PlanEntry extends Meta {
@@ -317,6 +373,36 @@ export interface PlanEntry extends Meta {
 	priority: "high" | "medium" | "low";
 	status: "pending" | "in_progress" | "completed";
 }
+/** ACP v2 plan update content. */
+export type PlanUpdateContent =
+	| ({ type: "items"; planId: string; entries: PlanEntry[] } & Meta)
+	| ({ type: "file"; planId: string; uri: string } & Meta)
+	| ({ type: "markdown"; planId: string; content: string } & Meta);
+/** Protocol error shape used on ACP v2 idle state updates and subagent errors. */
+export interface ProtocolErrorPayload {
+	code?: number;
+	message: string;
+	data?: unknown;
+}
+/** Work state for a subagent session (`subagent_update`). */
+export type SubagentWorkState =
+	| { state: "running" }
+	| { state: "requires_action" }
+	| { state: "unknown" }
+	| { state: "idle"; stopReason?: StopReason | "error" | null; error?: { message: string } | null };
+/** Session work-state transition in ACP v2 (`state_update`). */
+export type StateUpdatePayload =
+	| ({ sessionUpdate: "state_update"; state: "running" } & Meta)
+	| ({ sessionUpdate: "state_update"; state: "requires_action" } & Meta)
+	| ({
+			sessionUpdate: "state_update";
+			state: "idle";
+			stopReason?: StopReason | "error" | null;
+			usage?: Usage | null;
+			error?: ProtocolErrorPayload | null;
+	  } & Meta);
+/** Compaction lifecycle update in ACP v2. */
+export type CompactionStatus = "in_progress" | "completed" | "failed" | "cancelled";
 /** Session update payload. */
 export type SessionUpdate =
 	| ({
@@ -324,9 +410,17 @@ export type SessionUpdate =
 			content: ContentBlock;
 			messageId?: string;
 	  } & Meta)
+	| ({
+			sessionUpdate: "agent_message" | "agent_thought" | "user_message";
+			messageId: string;
+			content?: ContentBlock[] | null;
+	  } & Meta)
+	| StateUpdatePayload
 	| ({ sessionUpdate: "tool_call" } & ToolCall)
 	| ({ sessionUpdate: "tool_call_update" } & ToolCallUpdate)
 	| ({ sessionUpdate: "plan"; entries: PlanEntry[] } & Meta)
+	| ({ sessionUpdate: "plan_update"; plan: PlanUpdateContent } & Meta)
+	| ({ sessionUpdate: "plan_removed"; planId: string } & Meta)
 	| ({ sessionUpdate: "current_mode_update"; currentModeId: string } & Meta)
 	| ({ sessionUpdate: "config_option_update"; configOptions: SessionConfigOption[] } & Meta)
 	| ({ sessionUpdate: "available_commands_update"; availableCommands: AvailableCommand[] } & Meta)
@@ -336,6 +430,27 @@ export type SessionUpdate =
 			size: number;
 			used: number;
 			cost?: { amount: number; currency: string } | null;
+	  } & Meta)
+	| ({
+			sessionUpdate: "compaction_update";
+			compactionId: string;
+			status: CompactionStatus;
+			summary?: ContentBlock[] | null;
+			error?: string | null;
+	  } & Meta)
+	| ({
+			sessionUpdate: "subagent_update";
+			sessionId: SessionId;
+			title?: string | null;
+			description?: string | null;
+			state?: SubagentWorkState | null;
+	  } & Meta)
+	| ({
+			sessionUpdate: "session_message";
+			messageId: string;
+			senderSessionId?: SessionId | null;
+			recipientSessionId?: SessionId | null;
+			content: ContentBlock[];
 	  } & Meta);
 /** Notification containing a session update. */
 export interface SessionNotification extends Meta {
@@ -356,9 +471,9 @@ export interface Usage extends Meta {
 	cachedWriteTokens?: number | null;
 	thoughtTokens?: number | null;
 }
-/** Prompt response. */
+/** Prompt response (v1 carries `stopReason`; v2 returns `{}` and finishes via `state_update`). */
 export interface PromptResponse extends Meta {
-	stopReason: StopReason;
+	stopReason?: StopReason;
 	usage?: Usage | null;
 }
 
@@ -460,6 +575,7 @@ export interface Agent {
 	resumeSession?(params: ResumeSessionRequest): MaybePromise<ResumeSessionResponse>;
 	unstable_forkSession?(params: ForkSessionRequest): MaybePromise<ForkSessionResponse>;
 	closeSession?(params: CloseSessionRequest): MaybePromise<CloseSessionResponse | void>;
+	deleteSession?(params: DeleteSessionRequest): MaybePromise<DeleteSessionResponse | void>;
 	setSessionMode?(params: SetSessionModeRequest): MaybePromise<SetSessionModeResponse | void>;
 	setSessionConfigOption?(params: SetSessionConfigOptionRequest): MaybePromise<SetSessionConfigOptionResponse>;
 	extMethod?(method: string, params: Record<string, unknown>): MaybePromise<Record<string, unknown>>;

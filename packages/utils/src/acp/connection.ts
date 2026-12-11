@@ -8,6 +8,8 @@ import type {
 	CreateElicitationRequest,
 	CreateElicitationResponse,
 	CreateTerminalRequest,
+	DeleteSessionRequest,
+	DeleteSessionResponse,
 	ForkSessionRequest,
 	ForkSessionResponse,
 	InitializeRequest,
@@ -25,6 +27,7 @@ import type {
 	ReadTextFileResponse,
 	RequestPermissionRequest,
 	RequestPermissionResponse,
+	RequestPermissionWireRequest,
 	ResumeSessionRequest,
 	ResumeSessionResponse,
 	SessionNotification,
@@ -96,7 +99,7 @@ export class AgentSideConnection {
 		return this.#connection.notify("session/update", params);
 	}
 	/** Requests permission from the client. */
-	requestPermission(params: RequestPermissionRequest): Promise<RequestPermissionResponse> {
+	requestPermission(params: RequestPermissionWireRequest): Promise<RequestPermissionResponse> {
 		return this.#connection.request("session/request_permission", params);
 	}
 	/**
@@ -104,7 +107,7 @@ export class AgentSideConnection {
 	 * pending wire request (`$/cancel_request`) — used when user steering
 	 * supersedes an open permission dialog instead of waiting behind it.
 	 */
-	requestPermissionWithCancel(params: RequestPermissionRequest): {
+	requestPermissionWithCancel(params: RequestPermissionWireRequest): {
 		promise: Promise<RequestPermissionResponse>;
 		cancel(): void;
 	} {
@@ -242,6 +245,10 @@ export class ClientSideConnection {
 	closeSession(params: CloseSessionRequest): Promise<CloseSessionResponse> {
 		return this.#connection.request("session/close", params);
 	}
+	/** Deletes a session. */
+	deleteSession(params: DeleteSessionRequest): Promise<DeleteSessionResponse> {
+		return this.#connection.request("session/delete", params);
+	}
 	/** Sets a session mode. */
 	setSessionMode(params: SetSessionModeRequest): Promise<SetSessionModeResponse> {
 		return this.#connection.request("session/set_mode", params);
@@ -265,6 +272,7 @@ async function dispatchAgent(agent: Agent, method: string, params: unknown, noti
 		case "initialize":
 			return agent.initialize(params as InitializeRequest);
 		case "authenticate":
+		case "auth/login":
 			return invokeRequired(agent, agent.authenticate, method, params as AuthenticateRequest);
 		case "session/new":
 			return agent.newSession(params as NewSessionRequest);
@@ -278,6 +286,8 @@ async function dispatchAgent(agent: Agent, method: string, params: unknown, noti
 			return invokeRequired(agent, agent.unstable_forkSession, method, params as ForkSessionRequest);
 		case "session/close":
 			return invokeRequired(agent, agent.closeSession, method, params as CloseSessionRequest);
+		case "session/delete":
+			return invokeRequired(agent, agent.deleteSession, method, params as DeleteSessionRequest);
 		case "session/set_mode":
 			return invokeRequired(agent, agent.setSessionMode, method, params as SetSessionModeRequest);
 		case "session/set_config_option":

@@ -1,3 +1,4 @@
+import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { AgentBusyError, type AgentToolResult } from "@oh-my-pi/pi-agent-core";
@@ -26,6 +27,8 @@ import {
 	type CloseSessionRequest,
 	type CloseSessionResponse,
 	type CreateElicitationResponse,
+	type DeleteSessionRequest,
+	type DeleteSessionResponse,
 	type ElicitationContentValue,
 	type ElicitationPropertySchema,
 	type ForkSessionRequest,
@@ -40,6 +43,7 @@ import {
 	type NewSessionRequest,
 	type NewSessionResponse,
 	PROTOCOL_VERSION,
+	PROTOCOL_VERSION_V2,
 	type PromptRequest,
 	type PromptResponse,
 	RequestError,
@@ -82,6 +86,8 @@ import { normalizePlanTitle, type PlanApprovalDetails, resolveApprovedPlan } fro
 import { prePlanJournalData, readPrePlanJournalData } from "../../plan-mode/journal";
 import { resolvePlanModelTransition } from "../../plan-mode/model-transition";
 import { autosaveApprovedPlan } from "../../plan-mode/plan-autosave";
+import { AgentLifecycleManager } from "../../registry/agent-lifecycle";
+import { AgentRegistry } from "../../registry/agent-registry";
 import { type AgentSession, type AgentSessionEvent, cutsTurnOff } from "../../session/agent-session";
 import { INTERRUPTED_TURN_ERROR } from "../../session/exit-diagnostics";
 import { computeSessionContextBreakdownWithSavings } from "../../session/context-usage-runtime";
@@ -123,6 +129,7 @@ import {
 	TTS_SPEED_MIN,
 	TTS_SPEED_OPTIONS,
 } from "../../tts/models";
+import type { EventBus } from "../../utils/event-bus";
 import type { ConfiguredThinkingLevel } from "../../utils/render-utils";
 import { canonicalizeMessage } from "../../session/transcript/thinking-display";
 import { createAcpClientBridge } from "./acp-client-bridge";
@@ -132,8 +139,16 @@ import {
 	displayedNoteContent,
 	extractAssistantMessageText,
 	mapAgentSessionEventToAcpSessionUpdates,
+	mapIncomingAgentMessage,
 	normalizeReplayToolArguments,
 } from "./acp-event-mapper";
+import { AcpSubagentStreams } from "./acp-subagents";
+import {
+	adaptSessionNotificationForV2,
+	buildV2InitializeResponse,
+	normalizeClientCapabilities,
+	toV2ConfigOptions,
+} from "./acp-v2";
 import { ACP_TERMINAL_AUTH_FLAG } from "./terminal-auth";
 import { cfgDisabledExtensions, cfgExtensions } from "../../extensibility/settings";
 import {
@@ -411,16 +426,25 @@ function steeringQueueFromMeta(meta: unknown): "steering" | "followUp" {
 	return "steering";
 }
 
-type AcpLifetimeNotification = {
-	method: "_omp/compaction/start" | "_omp/compaction/end" | "_omp/retry/start" | "_omp/retry/end";
-	params: Record<string, unknown>;
-};
+type AcpLifetimeNotification =
+	| {
+			kind: "ext";
+			method: "_omp/compaction/start" | "_omp/compaction/end" | "_omp/retry/start" | "_omp/retry/end";
+			params: Record<string, unknown>;
+	  }
+	| {
+			kind: "sessionUpdate";
+			notification: SessionNotification;
+	  };
 
 type ManagedSessionRecord = {
 	/** Stable ACP handle, independent of the underlying durable session. */
 	readonly protocolSessionId: string;
 	session: AgentSession;
 	setToolUIContext: ((uiContext: ExtensionUIContext, hasUI: boolean) => void) | undefined;
+	subagentEventBus: EventBus | undefined;
+	subagents: AcpSubagentStreams | undefined;
+	activeCompactionId: string | undefined;
 	mcpManager: MCPManager | undefined;
 	// Ordered queue of MCP tool refreshes for this record. Rebuilt per
 	// `#configureMcpServers` call; drained on reconfigure so a stale in-flight
@@ -465,6 +489,7 @@ type ReplayableMessage = {
 	errorMessage?: string;
 	toolCallId?: string;
 	toolName?: string;
+	customType?: unknown;
 	details?: unknown;
 	isError?: boolean;
 };
@@ -496,6 +521,7 @@ type MCPSourceMap = {
 type AcpSessionHandle = {
 	session: AgentSession;
 	setToolUIContext: (uiContext: ExtensionUIContext, hasUI: boolean) => void;
+	subagentEventBus?: EventBus;
 };
 
 type CreateAcpSession = (
@@ -506,6 +532,7 @@ type CreateAcpSession = (
 function normalizeCreatedAcpSession(created: AgentSession | AcpSessionHandle): {
 	session: AgentSession;
 	setToolUIContext: AcpSessionHandle["setToolUIContext"] | undefined;
+	subagentEventBus?: EventBus;
 } {
 	return "session" in created ? created : { session: created, setToolUIContext: undefined };
 }
@@ -1081,6 +1108,7 @@ export class AcpAgent implements Agent {
 	#handleWrites: Promise<void> = Promise.resolve();
 	#disposePromise: Promise<void> | undefined;
 	#cleanupRegistered = false;
+	#protocolVersion: 1 | 2 = PROTOCOL_VERSION;
 	#clientCapabilities: ClientCapabilities | undefined;
 	#cancelCleanupTimeoutMs = ACP_CANCEL_CLEANUP_TIMEOUT_MS;
 	#blobs = new BlobStore(getBlobsDir());
@@ -1095,9 +1123,37 @@ export class AcpAgent implements Agent {
 		this.#cancelCleanupTimeoutMs = Math.max(1, timeoutMs);
 	}
 
+	#shouldExposeSubagents(): boolean {
+		return this.#protocolVersion >= PROTOCOL_VERSION_V2 || this.#clientCapabilities?.subagents != null;
+	}
+
+	#buildConfigOptionsForWire(session: AgentSession): SessionConfigOption[] {
+		const options = this.#buildConfigOptions(session);
+		return this.#protocolVersion >= PROTOCOL_VERSION_V2 ? toV2ConfigOptions(options) : options;
+	}
+
+	async #sendSessionUpdate(notification: SessionNotification): Promise<void> {
+		if (this.#protocolVersion >= PROTOCOL_VERSION_V2) {
+			const adapted = adaptSessionNotificationForV2(notification);
+			if (!adapted) return;
+			await this.#connection.sessionUpdate(adapted);
+			return;
+		}
+		await this.#connection.sessionUpdate(notification);
+	}
+
 	async initialize(params: InitializeRequest): Promise<InitializeResponse> {
 		this.#registerConnectionCleanup();
-		this.#clientCapabilities = params.clientCapabilities;
+		this.#protocolVersion = params.protocolVersion >= PROTOCOL_VERSION_V2 ? PROTOCOL_VERSION_V2 : PROTOCOL_VERSION;
+		this.#clientCapabilities = normalizeClientCapabilities(params);
+		const supportsTerminalAuth = this.#clientCapabilities?.auth?.terminal === true;
+		if (this.#protocolVersion >= PROTOCOL_VERSION_V2) {
+			return buildV2InitializeResponse({
+				version: VERSION,
+				supportsTerminalAuth,
+				terminalAuthFlag: ACP_TERMINAL_AUTH_FLAG,
+			});
+		}
 		const authMethods: AuthMethod[] = [
 			{
 				id: "agent",
@@ -1105,7 +1161,7 @@ export class AcpAgent implements Agent {
 				description: "Authenticate via the provider keys/OAuth state already configured under ~/.omp.",
 			},
 		];
-		if (params.clientCapabilities?.auth?.terminal === true) {
+		if (supportsTerminalAuth) {
 			authMethods.push({
 				type: "terminal",
 				id: "terminal",
@@ -1137,6 +1193,7 @@ export class AcpAgent implements Agent {
 					fork: {},
 					resume: {},
 					close: {},
+					delete: {},
 				},
 			},
 			// Top-level `_meta` (sibling of `agentCapabilities`) is where
@@ -1166,8 +1223,8 @@ export class AcpAgent implements Agent {
 		await record.session.modelRegistry.awaitBackgroundRefresh();
 		const response: NewSessionResponse = {
 			sessionId: record.protocolSessionId,
-			configOptions: this.#buildConfigOptions(record.session),
-			modes: this.#buildModeState(record.session),
+			configOptions: this.#buildConfigOptionsForWire(record.session),
+			...(this.#protocolVersion < PROTOCOL_VERSION_V2 ? { modes: this.#buildModeState(record.session) } : {}),
 		};
 		this.#scheduleBootstrapUpdates(record.protocolSessionId);
 		return response;
@@ -1175,14 +1232,16 @@ export class AcpAgent implements Agent {
 
 	async loadSession(params: LoadSessionRequest): Promise<LoadSessionResponse> {
 		this.#assertAbsoluteCwd(params.cwd);
+		const liveBeforeLoad = this.#sessions.get(params.sessionId);
+		liveBeforeLoad?.subagents?.announceAll();
 		const record = await this.#loadManagedSession(params.sessionId, params.cwd, params.mcpServers);
 		await this.#replaySessionHistory(record);
 		await record.session.modelRegistry.awaitBackgroundRefresh();
 		const response: LoadSessionResponse = {
-			configOptions: this.#buildConfigOptions(record.session),
-			modes: this.#buildModeState(record.session),
+			configOptions: this.#buildConfigOptionsForWire(record.session),
+			...(this.#protocolVersion < PROTOCOL_VERSION_V2 ? { modes: this.#buildModeState(record.session) } : {}),
 		};
-		this.#scheduleBootstrapUpdates(record.protocolSessionId);
+		this.#scheduleBootstrapUpdates(record.protocolSessionId, liveBeforeLoad !== undefined);
 		return response;
 	}
 
@@ -1208,13 +1267,18 @@ export class AcpAgent implements Agent {
 
 	async resumeSession(params: ResumeSessionRequest): Promise<ResumeSessionResponse> {
 		this.#assertAbsoluteCwd(params.cwd);
+		const liveBeforeResume = this.#sessions.get(params.sessionId);
+		liveBeforeResume?.subagents?.announceAll();
 		const record = await this.#resumeManagedSession(params.sessionId, params.cwd, params.mcpServers ?? []);
+		if (params.replayFrom?.type === "start") {
+			await this.#replaySessionHistory(record);
+		}
 		await record.session.modelRegistry.awaitBackgroundRefresh();
 		const response: ResumeSessionResponse = {
-			configOptions: this.#buildConfigOptions(record.session),
-			modes: this.#buildModeState(record.session),
+			configOptions: this.#buildConfigOptionsForWire(record.session),
+			...(this.#protocolVersion < PROTOCOL_VERSION_V2 ? { modes: this.#buildModeState(record.session) } : {}),
 		};
-		this.#scheduleBootstrapUpdates(record.protocolSessionId);
+		this.#scheduleBootstrapUpdates(record.protocolSessionId, liveBeforeResume !== undefined);
 		return response;
 	}
 
@@ -1224,8 +1288,8 @@ export class AcpAgent implements Agent {
 		await record.session.modelRegistry.awaitBackgroundRefresh();
 		const response: ForkSessionResponse = {
 			sessionId: record.protocolSessionId,
-			configOptions: this.#buildConfigOptions(record.session),
-			modes: this.#buildModeState(record.session),
+			configOptions: this.#buildConfigOptionsForWire(record.session),
+			...(this.#protocolVersion < PROTOCOL_VERSION_V2 ? { modes: this.#buildModeState(record.session) } : {}),
 		};
 		this.#scheduleBootstrapUpdates(record.protocolSessionId);
 		return response;
@@ -1243,10 +1307,31 @@ export class AcpAgent implements Agent {
 		return {};
 	}
 
+	async deleteSession(params: DeleteSessionRequest): Promise<DeleteSessionResponse> {
+		const record = this.#sessions.get(params.sessionId);
+		let sessionPath = record?.session.sessionManager.getSessionFile();
+		if (record) {
+			record.session.sessionManager.dropOnCloseIfEmpty();
+			await this.#closeManagedSession(params.sessionId, record);
+		}
+		if (!sessionPath) {
+			const stored = await this.#findStoredSessionById(params.sessionId);
+			sessionPath = stored?.path;
+		}
+		if (sessionPath) {
+			await fs.unlink(sessionPath).catch(error => {
+				if (!isEnoent(error)) {
+					logger.warn("Failed to delete ACP session file", { sessionId: params.sessionId, error });
+				}
+			});
+		}
+		return {};
+	}
+
 	async setSessionMode(params: SetSessionModeRequest): Promise<SetSessionModeResponse> {
 		const record = this.#getSessionRecord(params.sessionId);
 		await this.#applyModeChange(record, params.modeId);
-		await this.#connection.sessionUpdate({
+		await this.#sendSessionUpdate({
 			sessionId: record.protocolSessionId,
 			update: this.#buildCurrentModeUpdate(record.session),
 		});
@@ -1278,7 +1363,7 @@ export class AcpAgent implements Agent {
 		// `current_mode_update` notification that `setSessionMode` emits so
 		// ACP clients tracking session-mode state see a consistent transition.
 		if (params.configId === MODE_CONFIG_ID) {
-			await this.#connection.sessionUpdate({
+			await this.#sendSessionUpdate({
 				sessionId: record.protocolSessionId,
 				update: this.#buildCurrentModeUpdate(record.session),
 			});
@@ -1292,32 +1377,15 @@ export class AcpAgent implements Agent {
 		if (!handledBySubscription) {
 			await this.#pushConfigOptionUpdate(record);
 		}
-		return { configOptions: this.#buildConfigOptions(record.session) };
+		return { configOptions: this.#buildConfigOptionsForWire(record.session) };
 	}
 
 	async prompt(params: PromptRequest): Promise<PromptResponse> {
 		const record = this.#getSessionRecord(params.sessionId);
 		this.#activateLifetimeUpdates(record);
+		record.subagents?.start();
 		const activeTurn = record.promptTurn;
-		// A `_session/steering` refusal (`promptRequired`) now only ever
-		// happens while no client prompt owns the turn (idle, or an
-		// autonomous wake with no client forwarder) or during abort: the
-		// mid-dispatch window parks instead (see #handleSessionSteering), so
-		// a steer resubmitted through `session/prompt` can only arrive as an
-		// idle new turn (queued normally) or inside the abort window — where
-		// the implicit cancel below matches the user's stop intent. No
-		// resubmission bookkeeping is needed here anymore.
 		if (activeTurn && !activeTurn.settled && record.session.isStreaming) {
-			// New prompt arrived while the previous turn is still in-flight (e.g. the
-			// client sent a message immediately after pressing stop, before or without
-			// a preceding session/cancel notification). Implicitly cancel the running
-			// turn so the new prompt can queue behind the abort cleanup — identical to
-			// what cancel() does when called explicitly. #beginCancelCleanup is
-			// idempotent, so a concurrent session/cancel notification is harmless.
-			// Mirror cancel()'s timeout handling: if abort() hangs past the cleanup
-			// timeout, close the managed session instead of leaving it registered
-			// with a still-streaming AgentSession. The queued prompt below observes
-			// the same cleanup rejection and fails accordingly.
 			this.#beginCancelCleanup(record, activeTurn).catch(async (error: unknown) => {
 				logger.warn("ACP cancel cleanup timed out; closing session", {
 					acpSessionId: record.protocolSessionId,
@@ -1331,6 +1399,90 @@ export class AcpAgent implements Agent {
 		// the session). The carrier is marked by cancel() and consumed below.
 		const cancellation: PromptDispatchCancellation = { cancelled: false };
 		record.pendingPromptDispatches.push(cancellation);
+		if (this.#protocolVersion >= PROTOCOL_VERSION_V2) {
+			// In ACP v2, `session/prompt` returns `{}` once accepted and reports
+			// acceptance + completion through `user_message` and `state_update`.
+			queueMicrotask(() => {
+				void this.#runQueuedPromptV2(record, params, cancellation);
+			});
+			return {};
+		}
+		return await this.#executeQueuedPrompt(record, params, cancellation);
+	}
+
+	async #runQueuedPromptV2(
+		record: ManagedSessionRecord,
+		params: PromptRequest,
+		cancellation: PromptDispatchCancellation,
+	): Promise<void> {
+		let workAcceptedEmitted = false;
+		const emitWorkAccepted = async (): Promise<void> => {
+			if (workAcceptedEmitted) return;
+			workAcceptedEmitted = true;
+			await this.#sendSessionUpdate({
+				sessionId: record.protocolSessionId,
+				update: {
+					sessionUpdate: "user_message",
+					messageId: crypto.randomUUID(),
+					content: params.prompt,
+				},
+			});
+			await this.#sendSessionUpdate({
+				sessionId: record.protocolSessionId,
+				update: {
+					sessionUpdate: "state_update",
+					state: "running",
+				},
+			});
+		};
+		try {
+			const response = await this.#executeQueuedPrompt(record, params, cancellation, emitWorkAccepted);
+			await emitWorkAccepted().catch(() => undefined);
+			await this.#sendSessionUpdate({
+				sessionId: record.protocolSessionId,
+				update: {
+					sessionUpdate: "state_update",
+					state: "idle",
+					stopReason: response.stopReason ?? "end_turn",
+					...(response.usage !== undefined ? { usage: response.usage } : {}),
+				},
+			});
+		} catch (error: unknown) {
+			await emitWorkAccepted().catch(() => undefined);
+			const protocolError =
+				error instanceof RequestError
+					? {
+							code: error.code,
+							message: error.message,
+							...(error.data !== undefined ? { data: error.data } : {}),
+						}
+					: {
+							code: -32603,
+							message: error instanceof Error ? error.message : String(error),
+						};
+			await this.#sendSessionUpdate({
+				sessionId: record.protocolSessionId,
+				update: {
+					sessionUpdate: "state_update",
+					state: "idle",
+					stopReason: "end_turn",
+					error: protocolError,
+				},
+			}).catch(sendError => {
+				logger.warn("Failed to send ACP v2 idle error state_update", {
+					acpSessionId: record.protocolSessionId,
+					error: String(sendError),
+				});
+			});
+		}
+	}
+
+	async #executeQueuedPrompt(
+		record: ManagedSessionRecord,
+		params: PromptRequest,
+		cancellation: PromptDispatchCancellation,
+		onTurnStarting?: () => Promise<void>,
+	): Promise<PromptResponse> {
 		try {
 			return await this.#queuePrompt(record, async () => {
 				const previousTurn = record.promptTurn;
@@ -1368,6 +1520,10 @@ export class AcpAgent implements Agent {
 				record.promptTurn.unsubscribe = record.session.subscribe(event => {
 					this.#trackPromptEvent(record, event);
 				});
+
+				if (onTurnStarting) {
+					await onTurnStarting();
+				}
 
 				// Cancelled before the turn ever started (dispatch window or
 				// queued behind a cancelled predecessor): settle the wire
@@ -1558,7 +1714,7 @@ export class AcpAgent implements Agent {
 			},
 			notifyTitleChanged: async () => {
 				await this.#trackCommandDelivery(promptTurn, () =>
-					this.#connection.sessionUpdate({
+					this.#sendSessionUpdate({
 						sessionId: record.protocolSessionId,
 						update: {
 							sessionUpdate: "session_info_update",
@@ -1640,6 +1796,7 @@ export class AcpAgent implements Agent {
 	}
 
 	async cancel(params: { sessionId: string }): Promise<void> {
+		if (!this.#sessions.has(params.sessionId) && (await this.#cancelSubagentChild(params.sessionId))) return;
 		const record = this.#getSessionRecord(params.sessionId);
 		// Stop means stop everything accepted on this session: prompts still
 		// inside the dispatch window or queued behind the running turn must not
@@ -1694,6 +1851,53 @@ export class AcpAgent implements Agent {
 	}
 
 	/**
+	 * Cancel a tracked child subagent session by its ACP child session id (or
+	 * tracked agent id). Mirrors `handleRpcCancelSubagent` / PR #18936: starts
+	 * tombstone release first so the executor sees `aborted`, then aborts the
+	 * live session.
+	 */
+	async #cancelSubagentChild(sessionId: string): Promise<boolean> {
+		for (const record of this.#sessions.values()) {
+			const agentId = record.subagents?.resolveChildAgentId(sessionId);
+			if (!agentId) continue;
+			const ownerId = record.session.getAgentId();
+			const registry = AgentRegistry.global();
+			const ref = registry.get(agentId);
+			if (ref?.kind !== "sub") return true;
+			if (!this.#isOwnedDescendant(ref, ownerId)) continue;
+			try {
+				const liveSession = ref.status === "running" ? ref.session : null;
+				const [released, aborted] = await Promise.allSettled([
+					AgentLifecycleManager.global().release(agentId, ref, { tombstone: true }),
+					liveSession ? liveSession.abort({ reason: USER_INTERRUPT_LABEL }) : Promise.resolve(),
+				]);
+				if (released.status === "rejected") throw released.reason;
+				if (aborted.status === "rejected") throw aborted.reason;
+			} catch (error) {
+				throw new Error(
+					`Failed to cancel child session ${sessionId}: ${error instanceof Error ? error.message : String(error)}`,
+				);
+			}
+			return true;
+		}
+		return false;
+	}
+
+	#isOwnedDescendant(ref: { parentId?: string | undefined }, ownerId: string | undefined): boolean {
+		if (ownerId === undefined) return true;
+		if (ref.parentId === undefined) return true;
+		const seen = new Set<string>();
+		let current: string | undefined = ref.parentId;
+		while (current !== undefined) {
+			if (current === ownerId) return true;
+			if (seen.has(current)) return false;
+			seen.add(current);
+			current = AgentRegistry.global().get(current)?.parentId;
+		}
+		return false;
+	}
+
+	/**
 	 * Mark the turn canceled, stop event delivery and begin bounded abort cleanup.
 	 * The reason labels the aborted turn. Client cancels keep the user-interrupt label.
 	 */
@@ -1718,7 +1922,7 @@ export class AcpAgent implements Agent {
 		record.toolArgsById.clear();
 		const notifyOpenTools = Promise.allSettled(
 			openToolCallIds.map(toolCallId =>
-				this.#connection.sessionUpdate({
+				this.#sendSessionUpdate({
 					sessionId: record.protocolSessionId,
 					update: {
 						sessionUpdate: "tool_call_update",
@@ -1974,7 +2178,7 @@ export class AcpAgent implements Agent {
 	}
 
 	async #createNewSessionRecord(cwd: string, mcpServers: McpServer[]): Promise<ManagedSessionRecord> {
-		const { session, setToolUIContext } = normalizeCreatedAcpSession(
+		const { session, setToolUIContext, subagentEventBus } = normalizeCreatedAcpSession(
 			await this.#createSession(path.resolve(cwd), {
 				interactivePrompts: this.#clientCapabilities?.elicitation?.form != null,
 			}),
@@ -1985,7 +2189,13 @@ export class AcpAgent implements Agent {
 			await this.#disposeStandaloneSession(session);
 			throw error;
 		}
-		return await this.#registerPreparedSession(session, mcpServers, setToolUIContext);
+		return await this.#registerPreparedSession(
+			session,
+			mcpServers,
+			setToolUIContext,
+			session.sessionId,
+			subagentEventBus,
+		);
 	}
 
 	async #loadManagedSession(sessionId: string, cwd: string, mcpServers: McpServer[]): Promise<ManagedSessionRecord> {
@@ -2040,7 +2250,7 @@ export class AcpAgent implements Agent {
 
 	async #forkManagedSession(params: ForkSessionRequest): Promise<ManagedSessionRecord> {
 		const sourcePath = await this.#resolveForkSourceSessionPath(params.sessionId);
-		const { session, setToolUIContext } = normalizeCreatedAcpSession(
+		const { session, setToolUIContext, subagentEventBus } = normalizeCreatedAcpSession(
 			await this.#createSession(path.resolve(params.cwd), {
 				interactivePrompts: this.#clientCapabilities?.elicitation?.form != null,
 			}),
@@ -2059,7 +2269,13 @@ export class AcpAgent implements Agent {
 			await this.#disposeStandaloneSession(session);
 			throw error;
 		}
-		return await this.#registerPreparedSession(session, params.mcpServers ?? [], setToolUIContext);
+		return await this.#registerPreparedSession(
+			session,
+			params.mcpServers ?? [],
+			setToolUIContext,
+			session.sessionId,
+			subagentEventBus,
+		);
 	}
 
 	async #openStoredSession(
@@ -2068,7 +2284,7 @@ export class AcpAgent implements Agent {
 		mcpServers: McpServer[],
 		protocolSessionId: string,
 	): Promise<ManagedSessionRecord> {
-		const { session, setToolUIContext } = normalizeCreatedAcpSession(
+		const { session, setToolUIContext, subagentEventBus } = normalizeCreatedAcpSession(
 			await this.#createSession(path.resolve(cwd), {
 				interactivePrompts: this.#clientCapabilities?.elicitation?.form != null,
 			}),
@@ -2083,7 +2299,13 @@ export class AcpAgent implements Agent {
 			await this.#disposeStandaloneSession(session);
 			throw error;
 		}
-		return await this.#registerPreparedSession(session, mcpServers, setToolUIContext, protocolSessionId);
+		return await this.#registerPreparedSession(
+			session,
+			mcpServers,
+			setToolUIContext,
+			protocolSessionId,
+			subagentEventBus,
+		);
 	}
 
 	async #registerPreparedSession(
@@ -2091,18 +2313,23 @@ export class AcpAgent implements Agent {
 		mcpServers: McpServer[],
 		setToolUIContext: ((uiContext: ExtensionUIContext, hasUI: boolean) => void) | undefined,
 		protocolSessionId = session.sessionId,
+		subagentEventBus?: EventBus,
 	): Promise<ManagedSessionRecord> {
-		const record = this.#createManagedSessionRecord(session, setToolUIContext, protocolSessionId);
+		const record = this.#createManagedSessionRecord(session, setToolUIContext, protocolSessionId, subagentEventBus);
 		// Registered before extensions start: a `session_start` handler can already replace the durable session.
 		session.registerSessionChangeCallback(() => this.#rememberHandleSession(record));
 		record.displayTerminals = AcpDisplayTerminals.create(this.#clientCapabilities, update => {
-			this.#connection.sessionUpdate({ sessionId: record.protocolSessionId, update }).catch((error: unknown) => {
+			this.#sendSessionUpdate({ sessionId: record.protocolSessionId, update }).catch((error: unknown) => {
 				logger.warn("ACP terminal output update failed", { toolCallId: update.toolCallId, error });
 			});
 		});
 		session.setClientBridge({
-			...createAcpClientBridge(this.#connection, record.protocolSessionId, this.#clientCapabilities, () =>
-				record.session.sessionManager.getCwd(),
+			...createAcpClientBridge(
+				this.#connection,
+				record.protocolSessionId,
+				this.#clientCapabilities,
+				() => record.session.sessionManager.getCwd(),
+				this.#protocolVersion,
 			),
 			openToolOutput: toolCallId => record.displayTerminals?.openOutput(toolCallId),
 			isToolCallPublished(toolCallId, toolName, customWireName, emittedName) {
@@ -2119,6 +2346,15 @@ export class AcpAgent implements Agent {
 				return !promptTurn || promptTurn.settled || promptTurn.cancelRequested;
 			},
 		});
+		if (subagentEventBus && this.#shouldExposeSubagents()) {
+			record.subagents = new AcpSubagentStreams({
+				protocolSessionId: record.protocolSessionId,
+				session,
+				subagentEventBus,
+				protocolVersion: this.#protocolVersion,
+				sendNotification: notification => this.#sendSessionUpdate(notification),
+			});
+		}
 		// Client-declared servers live in `record.mcpManager`, not the session's
 		// own (ACP sessions run with `enableMCP: false`); read it live so every
 		// reconfiguration's `refreshMCPTools` rebuild renders its instructions.
@@ -2142,11 +2378,15 @@ export class AcpAgent implements Agent {
 		session: AgentSession,
 		setToolUIContext: ((uiContext: ExtensionUIContext, hasUI: boolean) => void) | undefined = undefined,
 		protocolSessionId = session.sessionId,
+		subagentEventBus: EventBus | undefined = undefined,
 	): ManagedSessionRecord {
 		return {
 			protocolSessionId,
 			session,
 			setToolUIContext,
+			subagentEventBus,
+			subagents: undefined,
+			activeCompactionId: undefined,
 			mcpManager: undefined,
 			mcpRefreshChain: undefined,
 			pendingMcpStartupChunks: [],
@@ -2172,15 +2412,38 @@ export class AcpAgent implements Agent {
 
 	#handleLifetimeEvent(record: ManagedSessionRecord, event: AgentSessionEvent): void {
 		const sessionId = record.protocolSessionId;
-		let notification: AcpLifetimeNotification;
+		if (event.type === "irc_message") {
+			if (!record.promptTurn || record.promptTurn.settled || record.promptTurn.cancelRequested) {
+				record.subagents?.reportRootIncoming(event.message);
+			}
+			return;
+		}
+		const notifications: AcpLifetimeNotification[] = [];
 		if (event.type === "auto_compaction_start") {
-			notification = {
+			notifications.push({
+				kind: "ext",
 				method: "_omp/compaction/start",
 				params: { sessionId, reason: event.reason, action: event.action },
-			};
+			});
+			if (this.#protocolVersion >= PROTOCOL_VERSION_V2) {
+				const compactionId = crypto.randomUUID();
+				record.activeCompactionId = compactionId;
+				notifications.push({
+					kind: "sessionUpdate",
+					notification: {
+						sessionId,
+						update: {
+							sessionUpdate: "compaction_update",
+							compactionId,
+							status: "in_progress",
+						},
+					},
+				});
+			}
 		} else if (event.type === "auto_compaction_end") {
 			// Undefined members drop out of the JSON-RPC payload.
-			notification = {
+			notifications.push({
+				kind: "ext",
 				method: "_omp/compaction/end",
 				params: {
 					sessionId,
@@ -2191,9 +2454,27 @@ export class AcpAgent implements Agent {
 					errorMessage: event.errorMessage,
 					tokensBefore: event.result?.tokensBefore,
 				},
-			};
+			});
+			if (this.#protocolVersion >= PROTOCOL_VERSION_V2) {
+				const compactionId = record.activeCompactionId ?? crypto.randomUUID();
+				record.activeCompactionId = undefined;
+				const status = event.aborted ? "cancelled" : event.errorMessage ? "failed" : "completed";
+				notifications.push({
+					kind: "sessionUpdate",
+					notification: {
+						sessionId,
+						update: {
+							sessionUpdate: "compaction_update",
+							compactionId,
+							status,
+							...(event.errorMessage ? { error: event.errorMessage } : {}),
+						},
+					},
+				});
+			}
 		} else if (event.type === "auto_retry_start") {
-			notification = {
+			notifications.push({
+				kind: "ext",
 				method: "_omp/retry/start",
 				params: {
 					sessionId,
@@ -2202,9 +2483,10 @@ export class AcpAgent implements Agent {
 					delayMs: event.delayMs,
 					errorMessage: stripRawHttpRequestDiagnostics(event.errorMessage),
 				},
-			};
+			});
 		} else if (event.type === "auto_retry_end") {
-			notification = {
+			notifications.push({
+				kind: "ext",
 				method: "_omp/retry/end",
 				params: {
 					sessionId,
@@ -2213,7 +2495,7 @@ export class AcpAgent implements Agent {
 					finalError:
 						event.finalError === undefined ? undefined : stripRawHttpRequestDiagnostics(event.finalError),
 				},
-			};
+			});
 		} else {
 			if (
 				record.lifetimeUpdatesReady &&
@@ -2223,11 +2505,21 @@ export class AcpAgent implements Agent {
 			}
 			return;
 		}
-		if (record.lifetimeUpdatesReady) this.#deliverLifetimeNotification(record, notification);
-		else (record.pendingLifetimeNotifications ??= []).push(notification);
+		for (const notification of notifications) {
+			if (record.lifetimeUpdatesReady) this.#deliverLifetimeNotification(record, notification);
+			else (record.pendingLifetimeNotifications ??= []).push(notification);
+		}
 	}
 
 	#deliverLifetimeNotification(record: ManagedSessionRecord, notification: AcpLifetimeNotification): void {
+		if (notification.kind === "sessionUpdate") {
+			this.#trackLifetimeDelivery(
+				record,
+				notification.notification.update.sessionUpdate,
+				this.#sendSessionUpdate(notification.notification),
+			);
+			return;
+		}
 		this.#trackLifetimeDelivery(
 			record,
 			notification.method,
@@ -2338,6 +2630,13 @@ export class AcpAgent implements Agent {
 			getToolArgs: toolCallId => record.toolArgsById.get(toolCallId),
 			cwd: record.session.sessionManager.getCwd(),
 			resolveImageData: resolveImageDataForAcp,
+			...(record.subagents
+				? {
+						sessionMessages: {
+							resolveAgentSessionId: agentId => record.subagents?.resolveAgentSessionId(agentId),
+						},
+					}
+				: {}),
 		})) {
 			if (!this.#canDeliver(record, promptTurn)) return;
 			if (notification.update.sessionUpdate === "tool_call") {
@@ -2349,7 +2648,7 @@ export class AcpAgent implements Agent {
 				record.openToolCallIds.delete(notification.update.toolCallId);
 			}
 			record.displayTerminals?.apply(event, notification.update, record.session.sessionManager.getCwd());
-			const delivery = this.#connection.sessionUpdate(notification);
+			const delivery = this.#sendSessionUpdate(notification);
 			if (notification.update.sessionUpdate === "tool_call" && event.type === "tool_execution_start") {
 				record.displayTerminals?.announced(event.toolCallId);
 				// Bounded by in-flight calls: every start/end above removes its entry.
@@ -2437,7 +2736,7 @@ export class AcpAgent implements Agent {
 			return;
 		}
 		progress.textEmitted = true;
-		await this.#connection.sessionUpdate({
+		await this.#sendSessionUpdate({
 			sessionId: record.protocolSessionId,
 			update: {
 				sessionUpdate: "agent_message_chunk",
@@ -2477,7 +2776,7 @@ export class AcpAgent implements Agent {
 		if (!errorMessage || isSilentAbort(lastAssistant)) {
 			return;
 		}
-		await this.#connection.sessionUpdate({
+		await this.#sendSessionUpdate({
 			sessionId: record.protocolSessionId,
 			update: {
 				sessionUpdate: "agent_message_chunk",
@@ -2627,7 +2926,7 @@ export class AcpAgent implements Agent {
 	async #emitCommandOutput(record: ManagedSessionRecord, turn: PromptTurnState, text: string): Promise<void> {
 		if (!text || !this.#ownsSettlement(record, turn)) return;
 		await this.#trackCommandDelivery(turn, () =>
-			this.#connection.sessionUpdate({
+			this.#sendSessionUpdate({
 				sessionId: record.protocolSessionId,
 				update: {
 					sessionUpdate: "agent_message_chunk",
@@ -2701,7 +3000,7 @@ export class AcpAgent implements Agent {
 	}
 
 	async #pushConfigOptionUpdate(record: ManagedSessionRecord): Promise<void> {
-		await this.#connection.sessionUpdate({
+		await this.#sendSessionUpdate({
 			sessionId: record.protocolSessionId,
 			update: {
 				sessionUpdate: "config_option_update",
@@ -3036,7 +3335,7 @@ export class AcpAgent implements Agent {
 			autosaveFailed = true;
 		}
 		try {
-			await this.#connection.sessionUpdate({
+			await this.#sendSessionUpdate({
 				sessionId: record.protocolSessionId,
 				update: this.#buildCurrentModeUpdate(session),
 			});
@@ -3123,23 +3422,8 @@ export class AcpAgent implements Agent {
 		};
 	}
 
-	#scheduleBootstrapUpdates(sessionId: string): void {
+	#scheduleBootstrapUpdates(sessionId: string, reportSubagentStates = false): void {
 		// Defer first notifications until the response has reached the client.
-		// Zed's agent-client-protocol reader dispatches responses and
-		// notifications to different async tasks; sending the first
-		// `available_commands_update` from `setTimeout(0)` reliably loses the
-		// race against the response handler and Zed logs `Received session
-		// notification for unknown session` then drops the update — leaving
-		// the slash-command palette empty (#1015 follow-up; see
-		// zed-industries/zed#55965 for the same race biting other ACP agents).
-		// `ACP_BOOTSTRAP_RACE_GUARD_MS` is invisible to the operator and large
-		// enough that the response future has scheduled before our timer fires
-		// on stdio-only transports.
-		//
-		// Lifetime events are captured at registration. Config changes before
-		// this guard are represented in the response's snapshot. Buffer compaction
-		// and retry transitions so the client can observe them once it knows the session.
-		// A prompt can open delivery sooner: it proves the client knows the id.
 		setTimeout(() => {
 			if (this.#connection.signal.aborted) {
 				return;
@@ -3149,6 +3433,10 @@ export class AcpAgent implements Agent {
 				return;
 			}
 			this.#activateLifetimeUpdates(record);
+			record.subagents?.start();
+			if (reportSubagentStates) {
+				record.subagents?.reportStates();
+			}
 			if (!record.commandMetadataUnsubscribe) {
 				record.commandMetadataUnsubscribe = record.session.subscribeCommandMetadataChanged(() => {
 					void this.#emitAvailableCommandsUpdate(record).catch(error => {
@@ -3174,7 +3462,7 @@ export class AcpAgent implements Agent {
 			const recovery = oauthCapable
 				? `until it is reauthorized (/mcp reauth ${name}) or the client restarts the session`
 				: "until the client restarts the session";
-			await this.#connection.sessionUpdate({
+			await this.#sendSessionUpdate({
 				sessionId,
 				update: {
 					sessionUpdate: "agent_message_chunk",
@@ -3185,14 +3473,14 @@ export class AcpAgent implements Agent {
 				},
 			});
 		}
-		await this.#connection.sessionUpdate({
+		await this.#sendSessionUpdate({
 			sessionId,
 			update: {
 				sessionUpdate: "available_commands_update",
 				availableCommands: await this.#buildAvailableCommands(record.session),
 			},
 		});
-		await this.#connection.sessionUpdate({
+		await this.#sendSessionUpdate({
 			sessionId,
 			update: {
 				sessionUpdate: "session_info_update",
@@ -3203,7 +3491,7 @@ export class AcpAgent implements Agent {
 	}
 
 	async #emitAvailableCommandsUpdate(record: ManagedSessionRecord): Promise<void> {
-		await this.#connection.sessionUpdate({
+		await this.#sendSessionUpdate({
 			sessionId: record.protocolSessionId,
 			update: {
 				sessionUpdate: "available_commands_update",
@@ -3235,7 +3523,7 @@ export class AcpAgent implements Agent {
 		if (contextUsage) {
 			const cost = await this.#sessionTreeCost(record);
 			if (!this.#canDeliver(record, promptTurn)) return;
-			await this.#connection.sessionUpdate({
+			await this.#sendSessionUpdate({
 				sessionId,
 				update: {
 					sessionUpdate: "usage_update",
@@ -3247,7 +3535,7 @@ export class AcpAgent implements Agent {
 		}
 
 		if (!this.#canDeliver(record, promptTurn)) return;
-		await this.#connection.sessionUpdate({
+		await this.#sendSessionUpdate({
 			sessionId,
 			update: {
 				sessionUpdate: "session_info_update",
@@ -3352,7 +3640,19 @@ export class AcpAgent implements Agent {
 		const cwd = record.session.sessionManager.getCwd();
 		const replayedToolCallIds = new Set<string>();
 		const replayedToolCallArgs = new Map<string, unknown>();
+		const sessionMessages = record.subagents
+			? { resolveAgentSessionId: (agentId: string) => record.subagents?.resolveAgentSessionId(agentId) }
+			: undefined;
 		for (const message of record.session.sessionManager.buildSessionContext().messages as ReplayableMessage[]) {
+			if (sessionMessages && message.role === "custom") {
+				const incoming = mapIncomingAgentMessage(message, record.protocolSessionId, sessionMessages);
+				if (incoming.length > 0) {
+					for (const notification of incoming) {
+						await this.#sendSessionUpdate(notification);
+					}
+					continue;
+				}
+			}
 			for (const notification of this.#messageToReplayNotifications(
 				record.protocolSessionId,
 				message,
@@ -3360,7 +3660,7 @@ export class AcpAgent implements Agent {
 				replayedToolCallIds,
 				replayedToolCallArgs,
 			)) {
-				await this.#connection.sessionUpdate(notification);
+				await this.#sendSessionUpdate(notification);
 			}
 		}
 	}
@@ -3842,6 +4142,8 @@ export class AcpAgent implements Agent {
 	async #disposeSessionRecord(record: ManagedSessionRecord, reason?: postmortem.Reason): Promise<void> {
 		record.lifetimeUnsubscribe?.();
 		record.commandMetadataUnsubscribe?.();
+		record.subagents?.dispose();
+		record.subagents = undefined;
 		record.pendingLifetimeNotifications = undefined;
 		if (record.mcpManager) {
 			const previous = record.mcpManager;
