@@ -1,4 +1,5 @@
 import type { Shell, ShellDeadline, ShellJobEvent, ShellJobExit, ShellJobInfo } from "@oh-my-pi/pi-natives";
+import { missingNativeExportMessage, nativeAddonStatus } from "@oh-my-pi/pi-natives/loader-state";
 import { formatDuration, logger, prompt, sanitizeText } from "@oh-my-pi/pi-utils";
 import {
 	AsyncJobError,
@@ -131,6 +132,9 @@ export function hasShellJobTransport(shell: ObservedShell): boolean {
 
 function transport(shell: ObservedShell): Transport {
 	if (shell[kTransport]) return shell[kTransport];
+	if (typeof shell.onJobEvent !== "function") {
+		throw new Error(missingNativeExportMessage("Shell.onJobEvent", nativeAddonStatus()));
+	}
 	const state: Transport = { listeners: new Map(), pending: new Map() };
 	// The native listener is unref'd and must not keep its Shell wrapper alive either.
 	const ref = new WeakRef(shell);

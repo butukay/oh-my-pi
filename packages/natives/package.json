@@ -101,6 +101,11 @@
       "types": "./native/sqlite-locks.d.ts",
       "import": "./native/sqlite-locks.js",
       "default": "./native/sqlite-locks.js"
+    },
+    "./loader-state": {
+      "types": "./native/loader-state.d.ts",
+      "import": "./native/loader-state.js",
+      "default": "./native/loader-state.js"
     }
   }
 }
