@@ -247,7 +247,7 @@ describe("ACP event mapper", () => {
 		[{ cells: [null, {}, { code: "" }, { code: "x" }, { language: "py", code: "y" }] }, "[?]\nx\n[py]\ny"],
 	])("builds eval source content from valid cells %#", (args, title) => {
 		const update = one(start("eval", args, { intent: "evaluating" }));
-		expect(update).toMatchObject({ title, kind: "execute", rawInput: args, content: [text(title)] });
+		expect(update).toMatchObject({ title, kind: "other", rawInput: args, content: [text(title)] });
 	});
 
 	it("limits eval source before emitting visible tool-call text", () => {
