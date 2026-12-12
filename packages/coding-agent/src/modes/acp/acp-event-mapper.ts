@@ -204,7 +204,6 @@ export function mapToolKind(toolName: string, args?: unknown): ToolKind {
 		case "bash":
 		case "shell":
 		case "exec":
-		case "eval":
 			return "execute";
 		case "grep":
 		case "glob":
@@ -214,6 +213,11 @@ export function mapToolKind(toolName: string, args?: unknown): ToolKind {
 			return "fetch";
 		case "todo":
 			return "think";
+		// Clients render `execute` as the shell command in `rawInput.command`. An eval call has
+		// none, so it showed as an empty command; as `other` the client shows its title and
+		// `{ language, code }` input.
+		case "eval":
+			return "other";
 		default:
 			return "other";
 	}
