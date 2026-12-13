@@ -115,6 +115,11 @@ export interface SlashCommandRuntime {
 	runGoalCommand?: (args: string) => Promise<GoalCommandResult>;
 	/** Start the `/guided-goal` interview; absent where the host has no goal controller. Resolves to the kickoff prompt. */
 	startGuidedGoal?: (initial: string) => Promise<string>;
+	/**
+	 * Host goal-mode command handler for `/goal` in ACP.
+	 * When provided, `/goal` delegates lifecycle and continuation handling to the ACP goal controller.
+	 */
+	handleGoalCommand?: (args: string) => Promise<SlashCommandResult>;
 }
 
 /** Outcome of `/loop` in a host that runs loops: a refusal, or a status line and/or the prompt that starts the loop. */
