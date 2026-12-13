@@ -107,6 +107,11 @@ export interface SlashCommandRuntime {
 	notifyConfigChanged?: (options?: { handledBySessionEvent?: boolean }) => Promise<void> | void;
 	/** Enter or leave the host's plan mode; absent where the host has no plan mode. */
 	setPlanMode?: (enabled: boolean) => Promise<void>;
+	/**
+	 * Host goal-mode command handler for `/goal` in non-TUI modes (ACP, RPC).
+	 * When provided, `/goal` delegates lifecycle and continuation handling to the host controller.
+	 */
+	handleGoalCommand?: (args: string) => Promise<SlashCommandResult>;
 }
 
 /**

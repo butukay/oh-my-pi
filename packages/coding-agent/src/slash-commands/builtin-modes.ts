@@ -51,6 +51,7 @@ import { COMPUTER_PRELUDE, switchPrelude } from "../eval/mentionable-preludes";
 import { cfgPrewalkFrom, cfgPrewalkInto, cfgSkillful } from "../session/settings";
 import { formatSlowModeResetClock } from "../session/anthropic-slow-mode";
 import { cfgExtendedContext } from "../session/context-settings";
+import { AcpGoalController, hasSessionGoalRuntime } from "../modes/acp/acp-goal";
 import { cfgGoalEnabled } from "../goals/settings";
 import { cfgPlanEnabled } from "../plan-mode/settings";
 import { formatKeyHint } from "../ui/keys/hints";
@@ -453,6 +454,17 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			if (runtime.ctx.preciseModeEnabled) return "Goal: blocked by precise mode";
 			const state = runtime.ctx.session.getGoalModeState();
 			return state ? `Goal: ${state.goal.status} (${shortDetail(state.goal.objective)})` : "Goal: off";
+		},
+		handle: async (command, runtime) => {
+			if (runtime.handleGoalCommand) {
+				return await runtime.handleGoalCommand(command.args);
+			}
+			if (!hasSessionGoalRuntime(runtime.session)) {
+				await runtime.output("Goal mode is unavailable in this session.");
+				return { consumed: true, failed: true };
+			}
+			const controller = new AcpGoalController(runtime.session);
+			return await controller.handleSlashCommand(command.args, runtime);
 		},
 		handleTui: draftModeHandler((ctx, prompt, input) => ctx.handleGoalModeCommand(prompt, input)),
 	},
