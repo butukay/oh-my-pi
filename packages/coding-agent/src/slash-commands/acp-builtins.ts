@@ -54,7 +54,11 @@ export async function executeAcpBuiltinSlashCommand(
 	const command = lookupBuiltinSlashCommand(parsed.name);
 	if (!command?.handle) return false;
 	// The builtin could only refuse, so the user's own command of that name runs instead.
-	if (command.hostFeature && !runtime[command.hostFeature] && runtime.session.hasSlashCommand(text)) return false;
+	const hasHostFeature =
+		!command.hostFeature ||
+		Boolean(runtime[command.hostFeature]) ||
+		(command.hostFeature === "runGoalCommand" && Boolean(runtime.handleGoalCommand));
+	if (!hasHostFeature && runtime.session.hasSlashCommand(text)) return false;
 	const result = await command.handle(parsed, runtime);
 	if (result === undefined) return { consumed: true };
 	return result;

@@ -120,6 +120,11 @@ export interface SlashCommandRuntime {
 	startGuidedGoal?: (initial: string) => Promise<string>;
 	/** Dispatch `/tan` work with the submitted images, reporting the outcome itself; absent where the host runs no tans. */
 	runTanCommand?: (work: string) => Promise<void>;
+	/**
+	 * Host goal-mode command handler for `/goal` in ACP.
+	 * When provided, `/goal` delegates lifecycle and continuation handling to the ACP goal controller.
+	 */
+	handleGoalCommand?: (args: string) => Promise<SlashCommandResult>;
 }
 
 /** Outcome of `/loop` in a host that runs loops: a refusal, or a status line and/or the prompt that starts the loop. */
